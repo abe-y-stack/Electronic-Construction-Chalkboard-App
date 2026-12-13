@@ -119,7 +119,7 @@ input{font:inherit}
 
 label.f{display:block;margin-bottom:12px}
 label.f>span{display:block;font-size:11px;color:var(--sub);letter-spacing:.06em;margin-bottom:5px}
-label.f>input{width:100%;padding:11px 13px;border-radius:10px;background:var(--field);border:0}
+label.f>input{width:100%;padding:11px 13px;border-radius:10px;background:var(--field);border:0;font-size:16px}
 label.f>input:focus{outline:2px solid var(--ink)}
 .sw{display:flex;align-items:center;justify-content:space-between;padding:12px 2px;
   border-bottom:1px solid var(--line);font-size:14px}
@@ -273,7 +273,8 @@ label.f>input:focus{outline:2px solid var(--ink)}
       <div id="bdFields"></div>
       <div class="sw"><span>日付を入れる</span><input type="checkbox" id="bdUseDate" checked></div>
       <label class="f" style="margin-top:12px"><span>日付</span><input type="text" id="bdDate"></label>
-      <p class="note">入力した項目だけが黒板に出ます。空欄の行は消えます。</p>
+      <button class="t-btn" id="bdToday" type="button" style="margin-top:6px">今日の日付にする</button>
+      <p class="note">入力した項目だけが黒板に出ます。空欄の行は消えます。<br>日付は撮影した日に自動で変わります。手で書き換えると、その日付のまま固定されます。</p>
     </div>
   </div>
 </div>
@@ -386,8 +387,23 @@ $$('.sheet').forEach(sh=>{
   sh.querySelector('.bd').onclick=()=>sh.classList.remove('on');
   const c=sh.querySelector('[data-close]'); if(c)c.onclick=()=>sh.classList.remove('on');
 });
-function todayJP(){const d=new Date(),y=d.getFullYear();
+function jpDate(d){const y=d.getFullYear();
   return (y>=2019?'令和'+(y-2018):y)+'年'+(d.getMonth()+1)+'月'+d.getDate()+'日';}
+function todayJP(){return jpDate(new Date());}
+/* 現場の日付を「自動（撮影日）」にするか。古いデータは作成日のままなら自動扱い */
+function isAutoDate(s){
+  if(s.f.dateAuto!==undefined)return s.f.dateAuto!==false;
+  return !(s.f.date||'').trim()||s.f.date===jpDate(new Date(s.at||Date.now()));
+}
+function refreshSiteDates(){
+  let ch=false;
+  for(const s of S.sites){
+    const a=isAutoDate(s);
+    if(s.f.dateAuto!==a){s.f.dateAuto=a;ch=true;}
+    if(a&&s.f.date!==todayJP()){s.f.date=todayJP();ch=true;}
+  }
+  return ch;
+}
 function site(){return S.sites.find(x=>x.id===S.siteId)||null;}
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,6);
 
@@ -462,13 +478,30 @@ function photoBlob(ph){
   if(ph.buf)return new Blob([ph.buf],{type:ph.mime||'image/jpeg'});
   return ph.blob;   // 旧データ用
 }
-async function compose(ph){
-  const c=document.createElement('canvas'); c.width=ph.w; c.height=ph.h;
+/* 画像のメモリ管理：大きい画像は最大3枚だけ持ち、外したものは解放する */
+const BMP_MAX=3;
+function bmpFree(b){try{b&&b.close&&b.close()}catch(e){}}
+function bmpGet(id){const b=bmpCache.get(id);if(b){bmpCache.delete(id);bmpCache.set(id,b);}return b;}
+function bmpPut(id,b){
+  const old=bmpCache.get(id);if(old&&old!==b)bmpFree(old);
+  bmpCache.delete(id);bmpCache.set(id,b);
+  while(bmpCache.size>BMP_MAX){const k=bmpCache.keys().next().value;bmpFree(bmpCache.get(k));bmpCache.delete(k);}
+}
+function bmpDrop(id){bmpFree(bmpCache.get(id));bmpCache.delete(id);}
+async function bmpOf(ph){let b=bmpGet(ph.id);if(!b){b=await createImageBitmap(photoBlob(ph));bmpPut(ph.id,b);}return b;}
+function freeCanvas(c){if(c){c.width=0;c.height=0;}}
+/* 写真＋黒板を1枚に合成。maxEdgeを渡すと縮小して作る（一覧・PDF用） */
+async function compose(ph,maxEdge){
+  const k=maxEdge?Math.min(1,maxEdge/Math.max(ph.w,ph.h)):1;
+  const c=document.createElement('canvas');c.width=Math.round(ph.w*k);c.height=Math.round(ph.h*k);
   const ctx=c.getContext('2d');
-  let bmp=bmpCache.get(ph.id);
-  if(!bmp){ bmp=await createImageBitmap(photoBlob(ph)); bmpCache.set(ph.id,bmp); }
-  ctx.drawImage(bmp,0,0,ph.w,ph.h);
+  let bmp=bmpGet(ph.id),temp=false;
+  if(!bmp){bmp=await createImageBitmap(photoBlob(ph));temp=true;}
+  ctx.drawImage(bmp,0,0,c.width,c.height);
+  if(temp)bmpFree(bmp);
+  ctx.setTransform(k,0,0,k,0,0);
   drawBoard(ctx,ph);
+  ctx.setTransform(1,0,0,1,0,0);
   return c;
 }
 
@@ -523,6 +556,7 @@ $('#flip').onclick=()=>{facing=facing==='environment'?'user':'environment';start
 
 $('#shot').onclick=async()=>{
   const v=$('#cam'),s=site(); if(!v.videoWidth||!s)return;
+  if(refreshSiteDates())save();
   const r=Math.min(1,MAXEDGE/Math.max(v.videoWidth,v.videoHeight));
   const c=document.createElement('canvas');
   c.width=Math.round(v.videoWidth*r);c.height=Math.round(v.videoHeight*r);
@@ -531,7 +565,8 @@ $('#shot').onclick=async()=>{
   S.shot={id:uid(),siteId:s.id,buf:await blob.arrayBuffer(),mime:'image/jpeg',
     w:c.width,h:c.height,
     f:JSON.parse(JSON.stringify(s.f)),board:{...s.board},at:Date.now()};
-  bmpCache.set(S.shot.id,await createImageBitmap(blob));
+  bmpPut(S.shot.id,await createImageBitmap(blob));
+  freeCanvas(c);
   view('v-shot');
   const pv=$('#spv');pv.width=S.shot.w;pv.height=S.shot.h;
   fitFrame($('#sframe'),S.shot.w,S.shot.h);
@@ -545,7 +580,7 @@ attachDrag($('#sov'),()=>S.shot,null,
 attachDrag($('#poov'),()=>S.photo,()=>S.photo&&Store.put(S.photo),
   ()=>openBoard(S.photo,'黒板',()=>drawOverlay($('#poov'),S.photo)));
 
-$('#sBack').onclick=()=>{ if(S.shot)bmpCache.delete(S.shot.id); S.shot=null; view('v-cam');
+$('#sBack').onclick=()=>{ if(S.shot)bmpDrop(S.shot.id); S.shot=null; view('v-cam');
   requestAnimationFrame(()=>drawOverlay($('#ov'),camObj())); };
 $('#sSave').onclick=async()=>{
   const b=$('#sSave');
@@ -574,7 +609,12 @@ let bdTarget=null,bdAfter=null;
   });
   FIELDS.forEach(x=>$('#bd_'+x.k).addEventListener('input',e=>{
     if(!bdTarget)return;bdTarget.f[x.k]=e.target.value;bdAfter&&bdAfter();persistTarget();}));
-  $('#bdDate').addEventListener('input',e=>{if(!bdTarget)return;bdTarget.f.date=e.target.value;bdAfter&&bdAfter();persistTarget()});
+  $('#bdDate').addEventListener('input',e=>{if(!bdTarget)return;bdTarget.f.date=e.target.value;
+    if(S.sites.includes(bdTarget)){const v=e.target.value.trim();bdTarget.f.dateAuto=(v===''||v===todayJP());}
+    bdAfter&&bdAfter();persistTarget()});
+  $('#bdToday').addEventListener('click',()=>{if(!bdTarget)return;bdTarget.f.date=todayJP();$('#bdDate').value=bdTarget.f.date;
+    if(S.sites.includes(bdTarget))bdTarget.f.dateAuto=true;
+    bdAfter&&bdAfter();persistTarget();toast('今日の日付にしました')});
   $('#bdUseDate').addEventListener('change',e=>{if(!bdTarget)return;bdTarget.f.useDate=e.target.checked;bdAfter&&bdAfter();persistTarget()});
   $('#bdSize').addEventListener('input',e=>{if(!bdTarget)return;bdTarget.board.s=(+e.target.value)/100;bdAfter&&bdAfter();persistTarget()});
 })();
@@ -644,7 +684,7 @@ async function renderTemplates(){
 /* ---------- 現場 ---------- */
 function newSite(name){
   const f={};FIELDS.forEach(x=>f[x.k]='');
-  f.kouji=name;f.date=todayJP();f.useDate=true;
+  f.kouji=name;f.date=todayJP();f.useDate=true;f.dateAuto=true;
   return {id:uid(),name,f,board:{x:.975,y:.975,s:.38},at:Date.now()};
 }
 async function renderSites(){
@@ -681,6 +721,18 @@ async function refreshCount(){
 }
 
 /* ---------- 写真一覧 ---------- */
+const thumbs=new Map();   // id -> {key,url}（小さい画像だけを保持）
+function thumbKey(ph){return JSON.stringify([ph.f,ph.board,ph.w,ph.h]);}
+async function thumbOf(ph){
+  const key=thumbKey(ph),t=thumbs.get(ph.id);
+  if(t&&t.key===key)return t.url;
+  const c=await compose(ph,480);
+  const b=await new Promise(res=>c.toBlob(res,'image/jpeg',.7));
+  freeCanvas(c);
+  if(t)URL.revokeObjectURL(t.url);
+  const url=URL.createObjectURL(b);thumbs.set(ph.id,{key,url});return url;
+}
+function dropThumb(id){const t=thumbs.get(id);if(t){URL.revokeObjectURL(t.url);thumbs.delete(id);}}
 async function openPhotos(sid){
   S.siteId=sid;await save();updateChip();
   const s=site();$('#phTitle').textContent=s.name;
@@ -692,7 +744,7 @@ async function openPhotos(sid){
     const c=document.createElement('div');c.className='cell';
     c.innerHTML='<i>'+(i+1)+'</i><div class="chk">✓</div>';
     const im=document.createElement('img');c.prepend(im);
-    (await compose(ph)).toBlob(b=>im.src=URL.createObjectURL(b),'image/jpeg',.6);
+    try{im.src=await thumbOf(ph);}catch(e){}
     c.onclick=()=>{
       if(selMode){
         if(selIds.has(ph.id)){selIds.delete(ph.id);c.classList.remove('sel');}
@@ -769,9 +821,12 @@ async function importPhotos(fileList){
       c.width=Math.round(bmp.width*r);c.height=Math.round(bmp.height*r);
       c.getContext('2d').drawImage(bmp,0,0,c.width,c.height);
       const blob=await new Promise(res=>c.toBlob(res,'image/jpeg',.92));
+      bmpFree(bmp);
       const ph={id:uid(),siteId:s.id,buf:await blob.arrayBuffer(),mime:'image/jpeg',
         w:c.width,h:c.height,
         f:JSON.parse(JSON.stringify(s.f)),board:{...s.board},at:base+i};
+      freeCanvas(c);
+      if(isAutoDate(s)&&list[i].lastModified)ph.f.date=jpDate(new Date(list[i].lastModified));
       await Store.put(ph);ok++;
     }catch(e){/* 読み込めない形式などはスキップ */}
   }
@@ -791,7 +846,7 @@ async function openPhoto(ph){
   const i=S.photos.indexOf(ph);$('#poTitle').textContent=(i+1)+' / '+S.photos.length;
   const pv=$('#popv');pv.width=ph.w;pv.height=ph.h;
   fitFrame($('#poframe'),ph.w,ph.h);
-  let bmp=bmpCache.get(ph.id);if(!bmp){bmp=await createImageBitmap(photoBlob(ph));bmpCache.set(ph.id,bmp)}
+  const bmp=await bmpOf(ph);
   pv.getContext('2d').drawImage(bmp,0,0);
   view('v-photo');
   requestAnimationFrame(()=>drawOverlay($('#poov'),ph));
@@ -800,12 +855,12 @@ $('#poBack').onclick=()=>openPhotos(S.siteId);
 $('#poEdit').onclick=()=>openBoard(S.photo,'黒板',()=>drawOverlay($('#poov'),S.photo));
 $('#poDel').onclick=async()=>{
   if(!confirm('この写真を削除します'))return;
-  await Store.del(S.photo.id);bmpCache.delete(S.photo.id);
+  await Store.del(S.photo.id);bmpDrop(S.photo.id);dropThumb(S.photo.id);
   await refreshCount();openPhotos(S.siteId);
 };
 $('#poSave').onclick=async()=>{
   const c=await compose(S.photo);
-  c.toBlob(b=>{dl(b,fname(S.photo)+'.jpg');toast('保存しました')},'image/jpeg',.92);
+  c.toBlob(b=>{freeCanvas(c);dl(b,fname(S.photo)+'.jpg');toast('保存しました')},'image/jpeg',.92);
 };
 function fname(ph){
   const s=site(),i=S.photos.indexOf(ph)+1;
@@ -826,7 +881,8 @@ async function buildPdf(){
     const ph=S.photos[i],slot=i%per;
     if(i>0&&slot===0)doc.addPage();
     const y0=M+slot*(ch+G),k=Math.min(cw/ph.w,ch/ph.h),w=ph.w*k,h=ph.h*k;
-    const url=(await compose(ph)).toDataURL('image/jpeg',.85);
+    const c=await compose(ph,1600);
+    const url=c.toDataURL('image/jpeg',.85);freeCanvas(c);
     doc.addImage(url,'JPEG',M+(cw-w)/2,y0+(ch-h)/2,w,h);
   }
   const n=doc.getNumberOfPages();
@@ -836,8 +892,11 @@ async function buildPdf(){
 }
 $('#phPdf').onclick=async()=>{
   if(!S.photos.length)return;
+  const btn=$('#phPdf');if(btn.disabled)return;btn.disabled=true;
   toast('PDFを作っています');
-  const doc=await buildPdf();
+  let doc;
+  try{doc=await buildPdf();}catch(e){toast('PDFを作れませんでした：'+(e.message||e));btn.disabled=false;return}
+  btn.disabled=false;
   const s=site();doc.save((s?s.name:'photos').replace(/[\\/:*?"<>|]/g,'')+'.pdf');
 };
 
@@ -846,7 +905,7 @@ $('#stName').addEventListener('input',e=>{const s=site();if(!s)return;
   s.name=e.target.value;$('#phTitle').textContent=s.name;updateChip();save()});
 $('#stDel').onclick=async()=>{
   const s=site();if(!confirm(s.name+' を写真ごと削除します'))return;
-  for(const ph of await Store.bySite(s.id))await Store.del(ph.id);
+  for(const ph of await Store.bySite(s.id)){await Store.del(ph.id);bmpDrop(ph.id);dropThumb(ph.id);}
   S.sites=S.sites.filter(x=>x.id!==s.id);S.siteId=S.sites[0]?S.sites[0].id:null;
   await save();sheet('sh-site',false);updateChip();refreshCount();renderSites();view('v-sites');
 };
@@ -860,6 +919,12 @@ addEventListener('unhandledrejection',e=>toast('エラー：'+((e.reason&&e.reas
   S.siteId=(await Store.get('siteId'))||null;
   if(!S.sites.length){const s=newSite('現場1');S.sites=[s];S.siteId=s.id;await save()}
   if(!site())S.siteId=S.sites[0].id;
+  if(refreshSiteDates())await save();
+  try{ if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{}); }catch(e){}
+  document.addEventListener('visibilitychange',()=>{
+    if(document.visibilityState!=='visible')return;
+    if(refreshSiteDates()){save();const v=document.querySelector('.view.on');if(v&&v.id==='v-cam')drawOverlay($('#ov'),camObj());}
+  });
   updateChip();refreshCount();
   $('#cName').onclick=()=>{const s=site();if(!s)return;$('#stName').value=s.name;sheet('sh-site')};
   await startCam();
